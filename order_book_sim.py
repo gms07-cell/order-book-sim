@@ -1,327 +1,209 @@
-import random
-import matplotlib.pyplot as plt
+"""Round-based order book experiment. Run with --help for the controls."""
 
-random.seed(42)
+import argparse
+import math
+from dataclasses import dataclass
+from random import Random
+from statistics import mean
 
-TOTAL_ROUNDS: int = 500
-TRUE_VALUE: float = 105.0
-KYLE_LAMBDA: float = 0.03   # cuts per-round noise from ±£5.6 to ±£3.4 std while preserving convergence
-VOLATILITY: float = 1.0
-EMA_DECAY: float = 0.97     # VPIN smoothing — ~23-round half-life, smoother alpha estimate
-N_NOISE_TRADERS: int = 5    # 1 informed : 5 noise ≈ 17% PIN, in line with Easley et al. (1996) NYSE estimates
+TRUE_VALUE = 105.0
+INITIAL_MID = 100.0
+IMPACT = 0.03
+RULES = ("resting", "batch-ask", "batch-midpoint", "batch-bid")
+
+
+@dataclass
+class Order:
+    owner: str
+    side: str
+    price: float
+    quantity: int
+
+    def __post_init__(self):
+        if self.side not in ("bid", "ask"):
+            raise ValueError("Expected bid or ask")
+        if not math.isfinite(self.price) or self.price <= 0:
+            raise ValueError("Price must be positive and finite")
+        if type(self.quantity) is not int or self.quantity <= 0:
+            raise ValueError("Quantity must be a positive integer")
+
+
+@dataclass(frozen=True)
+class Trade:
+    buyer: str
+    seller: str
+    price: float
+    quantity: int
 
 
 class OrderBook:
-    """
-    Central limit order book with price-time priority matching.
+    """Small enough to keep orders in arrival order and scan for the best price."""
 
-    Implements a simplified continuous double auction. Orders are matched when
-    the best bid meets or exceeds the best ask. Execution price is set at the ask,
-    consistent with the passive liquidity provider quoting and the aggressive
-    trader crossing the spread.
-    """
+    def __init__(self):
+        self.bids = []
+        self.asks = []
 
-    def __init__(self) -> None:
-        self.bids: list[dict] = []
-        self.asks: list[dict] = []
+    def _add(self, order):
+        (self.bids if order.side == "bid" else self.asks).append(order)
 
-    def add_order(self, order: dict) -> None:
-        if order['type'] == 'bid':
-            self.bids.append(order)
-        else:
-            self.asks.append(order)
+    def submit(self, order):
+        """Match immediately at the resting order's price. Keep any remainder."""
+        self._add(order)
+        return self._match("batch-ask" if order.side == "bid" else "batch-bid")
 
-    def best_bid(self) -> dict:
-        return sorted(self.bids, key=lambda x: x['price'], reverse=True)[0]
+    def batch(self, orders, rule):
+        """Reproduce the original end-of-round matching for sensitivity checks."""
+        if rule not in RULES[1:]:
+            raise ValueError("Unknown batch price rule")
+        for order in orders:
+            self._add(order)
+        return self._match(rule)
 
-    def best_ask(self) -> dict:
-        return sorted(self.asks, key=lambda x: x['price'])[0]
-
-    def match_orders(self) -> list[dict]:
-        self.trades: list[dict] = []
+    def _match(self, rule):
+        trades = []
         while self.bids and self.asks:
-            bid = self.best_bid()
-            ask = self.best_ask()
-            if bid['price'] < ask['price']:
+            # max and min return the first order in a tie, preserving FIFO.
+            bid = max(self.bids, key=lambda order: order.price)
+            ask = min(self.asks, key=lambda order: order.price)
+            if bid.price < ask.price:
                 break
-            qty = min(ask['quantity'], bid['quantity'])
-            self.trades.append({
-                'price': ask['price'],
-                'quantity': qty,
-                'bid_id': bid['id'],
-                'ask_id': ask['id'],
-            })
-            ask['quantity'] -= qty
-            bid['quantity'] -= qty
-            if ask['quantity'] == 0:
-                self.asks.remove(ask)
-            if bid['quantity'] == 0:
+            price = {"batch-ask": ask.price, "batch-bid": bid.price,
+                     "batch-midpoint": (bid.price + ask.price) / 2}[rule]
+            quantity = min(bid.quantity, ask.quantity)
+            trades.append(Trade(bid.owner, ask.owner, price, quantity))
+            bid.quantity -= quantity
+            ask.quantity -= quantity
+            if not bid.quantity:
                 self.bids.remove(bid)
-        return self.trades
+            if not ask.quantity:
+                self.asks.remove(ask)
+        return trades
 
 
-class NoiseTrader:
-    """
-    Uninformed trader submitting random orders around the current mid price.
-
-    Represents liquidity-motivated or noise trading (Black 1986). Prices are
-    drawn uniformly from [mid - 5, mid + 5], independent of any fundamental
-    value. Provides the market maker with a profitable uninformed counterparty.
-    """
-
-    def __init__(self, id: int) -> None:
-        self.id = id
-
-    def place_order(self, book: OrderBook, mid: float) -> None:
-        order = {
-            'id': self.id,
-            'type': random.choice(['bid', 'ask']),
-            'price': random.uniform(mid - 5, mid + 5),
-            'quantity': random.randint(1, 100),
-        }
-        book.add_order(order)
-
-
-class InformedTrader:
-    """
-    Trader with private knowledge of the asset's fundamental value.
-
-    Submits bids when the true value exceeds the mid (asset is cheap) and asks
-    when the true value is below the mid (asset is expensive). Price is
-    randomised between mid and true_value to avoid trivial detection. This
-    directional order flow is the mechanism driving Kyle (1985) price impact
-    and mid-price convergence toward the fundamental value.
-    """
-
-    def __init__(self, id: int, true_value: float) -> None:
-        self.id = id
-        self.true_value = true_value
-
-    def place_order(self, book: OrderBook, mid: float) -> None:
-        if self.true_value > mid:
-            order = {
-                'id': self.id,
-                'type': 'bid',
-                'price': random.uniform(mid, self.true_value),
-                'quantity': random.randint(1, 100),
-            }
-        else:
-            order = {
-                'id': self.id,
-                'type': 'ask',
-                'price': random.uniform(self.true_value, mid),
-                'quantity': random.randint(1, 100),
-            }
-        book.add_order(order)
-
-
+@dataclass
 class MarketMaker:
-    """
-    Strategic market maker combining Glosten-Milgrom and Avellaneda-Stoikov models.
+    inventory: int = 0
+    cash: float = 0.0
+    imbalance: float = 1 / 6
+    max_move: float = 0.0
+    buy_volume: int = 0
+    sell_volume: int = 0
 
-    Spread is set using the Glosten-Milgrom (1985) adverse selection framework:
-        s = 2 * alpha * value_uncertainty
-    where alpha is the estimated probability a counterparty is informed, and
-    value_uncertainty is the MM's prior half-range of possible fundamental values.
+    def quote(self, mid, remaining, rng):
+        self.max_move = max(self.max_move, abs(mid - INITIAL_MID))
+        uncertainty = max(1.0, 5.0 - self.max_move * 0.5)
+        spread = max(0.5, 2 * self.imbalance * uncertainty)
+        centre = mid - self.inventory * 0.05 * remaining
+        return [Order("maker", "bid", centre - spread / 2, rng.randint(1, 100)),
+                Order("maker", "ask", centre + spread / 2, rng.randint(1, 100))]
 
-    Quote midpoint is the Avellaneda-Stoikov (2008) reservation price:
-        r = mid - inventory * gamma * sigma^2 * T
-    where gamma is risk aversion, sigma is volatility, and T is time remaining.
+    def observe(self, orders, step):
+        for order in orders:
+            if order.side == "bid":
+                self.buy_volume += order.quantity
+            else:
+                self.sell_volume += order.quantity
+        if step % 10 == 0:
+            total = self.buy_volume + self.sell_volume
+            if total:
+                ratio = abs(self.buy_volume - self.sell_volume) / total
+                self.imbalance = 0.97 * self.imbalance + 0.03 * ratio
+            self.buy_volume = self.sell_volume = 0
 
-    Alpha is updated each round using a VPIN-inspired order flow imbalance estimator
-    (Easley, de Prado & O'Hara 2012): high |buy_vol - sell_vol| / total_vol signals
-    informed activity. An EMA smooths estimates across rounds.
-    """
-
-    def __init__(self, id: int, risk_aversion: float, alpha_prior: float,
-                 initial_mid: float, value_uncertainty: float = 5.0) -> None:
-        self.id = id
-        self.risk_aversion = risk_aversion
-        self.value_uncertainty = value_uncertainty  # prior half-range of possible values (= noise trader window)
-        self.initial_mid = initial_mid              # starting mid, used to track how much info has been revealed
-
-        self.inventory: int = 0
-        self.pnl: float = 0.0
-        self.spread: float = 0.0
-        self.res_price: float = 0.0
-        self.alpha: float = alpha_prior  # structural prior: 1 / (N_noise + 1)
-        self.max_revealed: float = 0.0  # monotonic ratchet — info revelation is one-directional
-        self._vpin_buy_acc: float = 0.0  # accumulated bid volume for current VPIN bucket
-        self._vpin_sell_acc: float = 0.0  # accumulated ask volume for current VPIN bucket
-        self._vpin_rounds: int = 0       # rounds elapsed in current bucket
-
-    def quote(self, book: OrderBook, mid: float, volatility: float, time_remaining: float) -> None:
-        # Ratchet: revealed info only increases — mid reversals don't re-widen uncertainty
-        self.max_revealed = max(self.max_revealed, abs(mid - self.initial_mid))
-        effective_uncertainty = max(1.0, self.value_uncertainty - self.max_revealed * 0.5)
-        # Glosten-Milgrom spread: adverse selection cost based on alpha and remaining uncertainty
-        gm_spread = 2 * self.alpha * effective_uncertainty
-        self.spread = max(0.5, gm_spread)
-        # Avellaneda-Stoikov reservation price: skew quotes to unwind inventory risk
-        self.res_price = mid - self.inventory * self.risk_aversion * (volatility ** 2) * time_remaining
-        book.add_order({
-            'id': self.id,
-            'type': 'bid',
-            'price': self.res_price - self.spread / 2,
-            'quantity': random.randint(1, 100),
-        })
-        book.add_order({
-            'id': self.id,
-            'type': 'ask',
-            'price': self.res_price + self.spread / 2,
-            'quantity': random.randint(1, 100),
-        })
-
-    def update(self, trade: dict) -> None:
-        if trade['bid_id'] == self.id:
-            self.inventory += trade['quantity']
-            self.pnl -= trade['quantity'] * trade['price']
-        elif trade['ask_id'] == self.id:
-            self.inventory -= trade['quantity']
-            self.pnl += trade['quantity'] * trade['price']
-
-    def update_alpha(self, buy_vol: float, sell_vol: float) -> None:
-        """
-        VPIN alpha update using volume buckets (Easley, de Prado & O'Hara 2012).
-
-        Accumulates submitted order volume across 10 rounds before updating. A single
-        round has high binomial variance with few traders; aggregating into buckets
-        lets the noise cancel and OIB converge toward the true structural alpha (~0.17).
-        """
-        self._vpin_buy_acc += buy_vol
-        self._vpin_sell_acc += sell_vol
-        self._vpin_rounds += 1
-        if self._vpin_rounds >= 10:
-            total = self._vpin_buy_acc + self._vpin_sell_acc
-            if total > 0:
-                oib = abs(self._vpin_buy_acc - self._vpin_sell_acc) / total
-                self.alpha = EMA_DECAY * self.alpha + (1 - EMA_DECAY) * oib
-            self._vpin_buy_acc = 0.0
-            self._vpin_sell_acc = 0.0
-            self._vpin_rounds = 0
-
-    def __repr__(self) -> str:
-        return (f"MarketMaker(inv={self.inventory:+d}, spread=£{self.spread:.2f}, "
-                f"alpha={self.alpha:.3f}, pnl=£{self.pnl:.2f})")
+    def update(self, trade):
+        change = trade.quantity * ((trade.buyer == "maker") - (trade.seller == "maker"))
+        self.inventory += change
+        self.cash -= change * trade.price
 
 
-# ----------------------------- SIMULATION ---------------------------------- #
+def noise_order(name, mid, rng):
+    return Order(name, rng.choice(["bid", "ask"]), rng.uniform(mid - 5, mid + 5),
+                 rng.randint(1, 100))
 
-history: dict = {
-    'mid': [],
-    'spread': [],
-    'pnl': [],
-    'mtm_pnl': [],
-    'inventory': [],
-    'trades': [],
-    'alpha': [],
-}
 
-mid: float = 100.0
+def simulate(seed=42, rounds=500, rule="resting", informed=True):
+    if rounds < 1 or rule not in RULES:
+        raise ValueError("Expected positive rounds and a valid price rule")
+    rng = Random(seed)
+    arrival = Random(f"arrival-{seed}")
+    maker = MarketMaker()
+    mid = INITIAL_MID
+    history = []
+    for step in range(1, rounds + 1):
+        book = OrderBook()
+        orders = [noise_order(str(i), mid, rng) for i in range(5)]
+        if informed:
+            side = "bid" if TRUE_VALUE > mid else "ask"
+            low, high = sorted((mid, TRUE_VALUE))
+            orders.append(Order("informed", side, rng.uniform(low, high), rng.randint(1, 100)))
+        else:
+            orders.append(noise_order("5", mid, rng))
 
-book = OrderBook()
-noise_traders = [NoiseTrader(i) for i in range(1, N_NOISE_TRADERS + 1)]
-informed = InformedTrader(id=N_NOISE_TRADERS + 1, true_value=TRUE_VALUE)
-mm = MarketMaker(id=N_NOISE_TRADERS + 2, risk_aversion=0.05,
-                 alpha_prior=1 / (N_NOISE_TRADERS + 1),
-                 initial_mid=mid)
+        quotes = maker.quote(mid, max(0.2, (rounds - step) / rounds), rng)
+        spread = quotes[1].price - quotes[0].price
+        # Capture submitted quantities before partial fills change them.
+        maker.observe(orders, step)
+        arrivals = orders + quotes
+        if rule == "resting":
+            arrival.shuffle(arrivals)
+            trades = [trade for order in arrivals for trade in book.submit(order)]
+        else:
+            trades = book.batch(arrivals, rule)
 
-for round_num in range(1, TOTAL_ROUNDS + 1):
-    mid_before = mid
-    book.bids = []
-    book.asks = []
+        for trade in trades:
+            maker.update(trade)
+        # The old signed outside flow equals minus the change in maker inventory.
+        mid = INITIAL_MID - IMPACT * maker.inventory
+        history.append(dict(mid=mid, spread=spread, trades=len(trades), cash=maker.cash,
+                            inventory=maker.inventory, imbalance=maker.imbalance,
+                            mtm=maker.cash + maker.inventory * mid))
+    return history
 
-    for trader in noise_traders:
-        trader.place_order(book, mid)
-    informed.place_order(book, mid)
 
-    time_remaining = max(0.2, (TOTAL_ROUNDS - round_num) / TOTAL_ROUNDS)
-    mm.quote(book, mid, VOLATILITY, time_remaining)
+def plot(history):
+    import matplotlib.pyplot as plt
 
-    # Capture submitted volumes before matching — VPIN should use all submitted orders, not just executed
-    non_mm_bid_vol = sum(o['quantity'] for o in book.bids if o['id'] != mm.id)
-    non_mm_ask_vol = sum(o['quantity'] for o in book.asks if o['id'] != mm.id)
+    fig, axes = plt.subplots(2, 3, figsize=(14, 7))
+    panels = [("mid", "Reference price (£)"), ("spread", "Quoted spread (£)"),
+              ("trades", "Trades per round"), ("mtm", "Marked P&L (£)"),
+              ("inventory", "Maker inventory"), ("imbalance", "Smoothed volume imbalance")]
+    for ax, (key, title) in zip(axes.flat, panels):
+        ax.plot(range(1, len(history) + 1), [row[key] for row in history])
+        ax.set(title=title, xlabel="Round")
+        if key == "mid":
+            ax.axhline(TRUE_VALUE, color="green", linestyle="--", label="Fundamental value")
+            ax.legend()
+    fig.tight_layout()
+    plt.show()
 
-    trades = book.match_orders()
 
-    # Kyle (1985): mid adjusts by lambda * net signed order flow from non-MM traders
-    buy_flow = sum(t['quantity'] for t in trades if t['bid_id'] != mm.id)
-    sell_flow = sum(t['quantity'] for t in trades if t['ask_id'] != mm.id)
-    mid += KYLE_LAMBDA * (buy_flow - sell_flow)
-    mid_after = mid
+def compare(seeds, rounds):
+    print("Rule              Mean marked P&L    Mean absolute price error")
+    for rule, informed in [(r, True) for r in RULES] + [("resting", False)]:
+        ends = [simulate(i, rounds, rule, informed)[-1] for i in range(seeds)]
+        pnl = mean(row["mtm"] for row in ends)
+        error = mean(abs(row["mid"] - TRUE_VALUE) for row in ends)
+        label = rule if informed else "resting (noise)"
+        print(f"{label:<18} £{pnl:>12,.2f}    £{error:>8.3f}")
 
-    for trade in trades:
-        mm.update(trade)
-    mm.update_alpha(non_mm_bid_vol, non_mm_ask_vol)
 
-    mtm_pnl = mm.pnl + mm.inventory * mid
-
-    print(
-        f"Round {round_num:3d} | Mid: £{mid:7.2f} | Spread: £{mm.spread:.2f} "
-        f"| Inv: {mm.inventory:+5d} | MTM P&L: £{mtm_pnl:+10.2f} "
-        f"| Alpha: {mm.alpha:.3f} | Trades: {len(trades)}"
-    )
-
-    history['mid'].append(mid)
-    history['spread'].append(mm.spread)
-    history['pnl'].append(mm.pnl)
-    history['mtm_pnl'].append(mtm_pnl)
-    history['inventory'].append(mm.inventory)
-    history['trades'].append(len(trades))
-    history['alpha'].append(mm.alpha)
-
-print("\n=== FINAL STATE ===")
-print(f"Final mid price:   £{mid:.2f}  (True value: £{TRUE_VALUE:.2f})")
-print(f"MM cash P&L:       £{mm.pnl:.2f}")
-print(f"MM MTM P&L:        £{mm.pnl + mm.inventory * mid:.2f}")
-print(f"MM inventory:      {mm.inventory:+d} units")
-print(f"MM alpha estimate: {mm.alpha:.3f}")
-
-# -------------------------------- PLOTS ------------------------------------ #
-
-rounds = list(range(1, TOTAL_ROUNDS + 1))
-
-fig, axes = plt.subplots(2, 3, figsize=(18, 8))
-fig.suptitle('Market Microstructure Simulation', fontsize=14, fontweight='bold')
-
-axes[0, 0].plot(rounds, history['mid'], label='Mid Price', color='blue')
-axes[0, 0].axhline(y=TRUE_VALUE, color='green', linestyle='--', label=f'True Value (£{TRUE_VALUE:.0f})')
-axes[0, 0].set_title('Price Convergence')
-axes[0, 0].set_xlabel('Round')
-axes[0, 0].set_ylabel('Price (£)')
-axes[0, 0].legend()
-
-axes[0, 1].plot(rounds, history['spread'], color='red')
-axes[0, 1].set_title('Bid-Ask Spread (Glosten-Milgrom)')
-axes[0, 1].set_xlabel('Round')
-axes[0, 1].set_ylabel('Spread (£)')
-
-axes[0, 2].plot(rounds, history['trades'], color='steelblue')
-axes[0, 2].set_title('Trades per Round')
-axes[0, 2].set_xlabel('Round')
-axes[0, 2].set_ylabel('Number of Trades')
-
-axes[1, 0].plot(rounds, history['pnl'], color='purple', linestyle='--', label='Cash P&L')
-axes[1, 0].plot(rounds, history['mtm_pnl'], color='darkviolet', label='MTM P&L')
-axes[1, 0].axhline(y=0, color='black', linestyle='--', linewidth=0.8)
-axes[1, 0].set_title('Market Maker P&L')
-axes[1, 0].set_xlabel('Round')
-axes[1, 0].set_ylabel('P&L (£)')
-axes[1, 0].legend()
-
-axes[1, 1].plot(rounds, history['inventory'], color='orange')
-axes[1, 1].axhline(y=0, color='black', linestyle='--', linewidth=0.8)
-axes[1, 1].set_title('Market Maker Inventory')
-axes[1, 1].set_xlabel('Round')
-axes[1, 1].set_ylabel('Units')
-
-axes[1, 2].plot(rounds, history['alpha'], color='teal')
-axes[1, 2].axhline(y=1 / (N_NOISE_TRADERS + 1), color='gray', linestyle='--',
-                   label=f'Structural prior ({1/(N_NOISE_TRADERS+1):.2f})')
-axes[1, 2].set_title("MM's Alpha Estimate (VPIN)")
-axes[1, 2].set_xlabel('Round')
-axes[1, 2].set_ylabel('Alpha  P[informed]')
-axes[1, 2].legend()
-
-plt.tight_layout()
-plt.show()
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--rounds", type=int, default=500)
+    parser.add_argument("--rule", choices=RULES, default="resting")
+    parser.add_argument("--noise-only", action="store_true")
+    parser.add_argument("--no-plot", action="store_true")
+    parser.add_argument("--compare", type=int, metavar="N", help="compare rules on seeds 0 to N-1")
+    args = parser.parse_args()
+    if args.rounds < 1 or (args.compare is not None and args.compare < 1):
+        parser.error("rounds and seed count must be positive")
+    if args.compare:
+        compare(args.compare, args.rounds)
+    else:
+        rows = simulate(args.seed, args.rounds, args.rule, not args.noise_only)
+        end = rows[-1]
+        print(f"Reference £{end['mid']:.2f} | Inventory {end['inventory']:+d} | "
+              f"Cash £{end['cash']:,.2f} | Marked P&L £{end['mtm']:,.2f}")
+        if not args.no_plot:
+            plot(rows)
